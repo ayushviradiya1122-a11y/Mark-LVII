@@ -1051,9 +1051,7 @@ _DECLS = [
          "confidence": {"type": "NUMBER"},
          "project": {"type": "STRING"},
          "related": {"type": "ARRAY", "items": {"type": "STRING"}},
-         "reason": {"type": "STRING"},
-         "explicit_user_request": {"type": "BOOLEAN",
-                                   "description": "True only if the user explicitly asked you to remember the fact"}},
+         "reason": {"type": "STRING"}},
          "required": ["category", "key", "value"]}},
     {"name": "recall_memory",
      "description": "Look up a stored fact about the user that is not in the memory block — call "
@@ -1270,7 +1268,7 @@ class ToolBox:
             project=a.get("project"),
             related=a.get("related"),
             reason=a.get("reason"),
-            explicit_user_request=a.get("explicit_user_request"),
+            user_text=ctx.get("user_text", ""),
         )
         memory = load_memory()
         entry = memory.get(cat, {}).get(key, {})
@@ -2128,7 +2126,11 @@ class Runtime:
             try:
                 final, turns = self.brain.run(
                     self.state.history(conv), text, tools=is_message,
-                    ctx={"chat": chat, "origin": "telegram" if is_message else "event"},
+                    ctx={
+                        "chat": chat,
+                        "origin": "telegram" if is_message else "event",
+                        "user_text": text if is_message else "",
+                    },
                     on_text=lambda t, _final: self.telegram.reply(chat, t, name))
                 self.state.save_history(conv, turns)
                 if is_message and final:
@@ -2721,6 +2723,7 @@ class Runtime:
                 )
                 if matching_tombstones and (
                     entry.get("explicit_user_request") is not True
+                    or entry.get("consent_verified_by") != "user_message"
                     or str(entry.get("consent_at") or "") <= latest_forgotten
                 ):
                     continue
