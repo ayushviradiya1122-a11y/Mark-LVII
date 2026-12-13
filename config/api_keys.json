@@ -1,0 +1,53 @@
+{
+    "os_system": "windows",
+    "local_only": false,
+    "gemini_api_key": "",
+    "hud_style": "core",
+    "assistant_name": "JARVIS",
+    "user_name": "",
+    "ui_color": "#00d4ff",
+    "providers": {
+        "creds": {
+            "openai_compat@minimax": {
+                "base_url": "https://api.minimax.io/v1",
+                "model": "MiniMax-M3.1-Flash",
+                "max_tools": "",
+                "max_tool_chars": "",
+                "catalog": "minimax",
+                "api_key": "",
+                "vision": ""
+            },
+            "openai_compat@openai": {
+                "base_url": "https://api.openai.com/v1",
+                "model": "",
+                "max_tools": "",
+                "max_tool_chars": "",
+                "catalog": "openai",
+                "api_key": "",
+                "vision": ""
+            }
+        },
+        "mode": "gemini",
+        "pipeline": {
+            "stt": "",
+            "llm": "",
+            "tts": ""
+        },
+        "sidecar": "openai_compat@openai",
+        "sidecar_first": false,
+        "coding": "openai_compat@minimax"
+    },
+    "plugin_config": {
+        "telegram_remote": {
+            "bot_token": "",
+            "authorized_user_ids": "",
+            "authorized_chat_ids": ""
+        }
+    },
+    "plugins_enabled": {
+        "telegram_remote": true
+    },
+    "push_to_talk_enabled": true,
+    "camera_index": 0,
+    "voice_name": "Charon"
+}
