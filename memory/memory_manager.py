@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tempfile
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from threading import RLock
@@ -45,6 +46,33 @@ _SENSITIVE_TERMS = re.compile(
     r"religion|religious belief|race|ethnicity|sexual orientation|"
     r"political affiliation|income|debt|home address|exact address)\b"
 )
+_MEMORY_CONSENT_DIRECTIVE = re.compile(
+    r"(?i)(?:^\s*(?:please\s+)?(?:remember|save|store|memorize|keep\s+in\s+mind)\b|"
+    r"\b(?:please|can you|could you|would you|i want you to|i would like you to|"
+    r"i'd like you to|i request you to)\s+"
+    r"(?:please\s+)?(?:remember|save|store|memorize)\b|"
+    r"\b(?:hey\s+)?jarvis[, ]+\s*(?:remember|save|store|memorize)\b|"
+    r"\b(?:hatırla|hatırlayın|aklında tut|aklınızda tut|kaydet|recuerda|guarda|"
+    r"souviens-toi|mémorise|memorise|merk dir|speichere|"
+    r"याद\s+रखो|याद\s+रखना|याद\s+रखिए|सहेजें|"
+    r"запомни|помни|сохрани|记住|请记住|保存|覚えて|記憶して)\b)"
+)
+_MEMORY_CONSENT_NEGATION = re.compile(
+    r"(?i)\b(?:don't|do not|never|not to|stop|i do not want you to|i don't want you to)\s+"
+    r"(?:ever\s+)?(?:remember|save|store|memorize|keep|hatırla|kaydet)\b|"
+    r"\bno\s+(?:recuerdes|guardes)\b|"
+    r"\bne\s+(?:te\s+)?(?:souviens|mémorise|memorise)\b.*\bpas\b|"
+    r"\bне\s+(?:запоминай|сохраняй|помни)\b|"
+    r"(?:不要|别|不必)(?:记住|保存)|(?:覚えないで|記憶しないで)"
+)
+_CONSENT_STOP_WORDS = {
+    "about", "after", "also", "and", "are", "been", "being", "condition",
+    "could", "diagnosed", "diagnosis", "details", "fact", "from", "have",
+    "health", "here", "information", "into", "is", "keep", "known",
+    "memory", "medical", "me", "my", "note", "number", "person", "please",
+    "preference", "remember", "save", "status", "store", "that", "the",
+    "their", "them", "there", "this", "user", "was", "with", "you",
+}
 
 
 class MemoryStoreError(RuntimeError):
@@ -53,6 +81,50 @@ class MemoryStoreError(RuntimeError):
 
 class MemoryRejectedError(ValueError):
     """A memory fact failed a privacy or quality guard."""
+
+
+def has_explicit_memory_consent(user_text: str, key: str, value: str) -> bool:
+    """Verify consent from the actual user message, not model tool arguments."""
+    text = unicodedata.normalize("NFKC", str(user_text or "")).casefold()
+    directive = _MEMORY_CONSENT_DIRECTIVE.search(text)
+    if not directive or _MEMORY_CONSENT_NEGATION.search(text):
+        return False
+
+    terms = [
+        token.casefold()
+        for token in re.findall(r"[^\W_]+", str(value or ""), flags=re.UNICODE)
+        if token.casefold() not in _CONSENT_STOP_WORDS
+        and (len(token) >= 4 or (token.isdigit() and len(token) >= 2))
+    ]
+    if not terms:
+        return False
+    boundary = re.compile(r"[.!?;。\n]")
+    start = max(
+        (match.end() for match in boundary.finditer(text, 0, directive.start())),
+        default=0,
+    )
+    end_match = boundary.search(text, directive.end())
+    end = end_match.start() if end_match else len(text)
+    sentence = text[start:end]
+
+    def contains_fact_term(segment: str) -> bool:
+        message_terms = re.findall(r"[^\W_]+", segment, flags=re.UNICODE)
+        return any(
+            word == term or (len(term) >= 6 and word.startswith(term[:5]))
+            for term in terms
+            for word in message_terms
+        )
+
+    if contains_fact_term(sentence):
+        return True
+    if re.search(r"(?i)\b(?:this|that|it|bunu|şunu)\b", sentence):
+        previous_start = max(
+            (match.end() for match in boundary.finditer(text, 0, start)),
+            default=0,
+        )
+        return contains_fact_term(text[previous_start:start])
+    return False
+
 
 # ── Why there are two very different numbers here ────────────────────────────
 #
@@ -300,15 +372,21 @@ def _validate_memory_fact(category: str, key: str, payload: dict) -> None:
         r"income|debt|address|passport|social_security)(?![a-z0-9])",
         key,
     )
-    if (sensitive_key or _SENSITIVE_TERMS.search(combined)) \
-            and payload.get("explicit_user_request") is not True:
+    has_consent = has_explicit_memory_consent(
+        payload.get("_user_text", ""), key, value
+    )
+    if (sensitive_key or _SENSITIVE_TERMS.search(combined)) and not has_consent:
         raise MemoryRejectedError(
             "This may be sensitive personal information; it is only stored when "
             "the user explicitly asks JARVIS to remember it."
         )
 
 
-def _memory_entry(existing, payload: dict, new_value: str) -> dict:
+def _memory_entry(existing, payload: dict, new_value: str, key: str) -> dict:
+    payload = dict(payload)
+    payload["explicit_user_request"] = has_explicit_memory_consent(
+        payload.get("_user_text", ""), key, new_value
+    )
     now = _now()
     stamp = now.isoformat(timespec="seconds")
     day = now.date().isoformat()
@@ -348,6 +426,7 @@ def _memory_entry(existing, payload: dict, new_value: str) -> dict:
         if payload.get("explicit_user_request") is True:
             entry["explicit_user_request"] = True
             entry["consent_at"] = stamp
+            entry["consent_verified_by"] = "user_message"
             changed = True
         if changed:
             entry["updated_at"] = stamp
@@ -404,6 +483,7 @@ def _memory_entry(existing, payload: dict, new_value: str) -> dict:
     if payload.get("explicit_user_request") is True:
         entry["explicit_user_request"] = True
         entry["consent_at"] = stamp
+        entry["consent_verified_by"] = "user_message"
     return entry
 
 
@@ -424,7 +504,7 @@ def _recursive_update(target: dict, updates: dict) -> bool:
             existing = target.get(key, {})
             payload = value if isinstance(value, dict) else {"value": value}
             new_val = _truncate_value(str(payload["value"]))
-            entry = _memory_entry(existing, payload, new_val)
+            entry = _memory_entry(existing, payload, new_val, str(key))
             if entry != existing:
                 target[key] = entry
                 changed = True
@@ -453,7 +533,11 @@ def update_memory(memory_update: dict) -> dict:
                         isinstance(item, dict) and item.get("fingerprint") == fingerprint
                         for item in tombstones
                     ) if isinstance(tombstones, list) else False
-                    if match and payload.get("explicit_user_request") is not True:
+                    has_consent = has_explicit_memory_consent(
+                        payload.get("_user_text", ""), str(key),
+                        str(payload.get("value") or ""),
+                    )
+                    if match and not has_consent:
                         raise MemoryRejectedError(
                             "This memory was previously forgotten. Only store it again "
                             "if the user explicitly asks JARVIS to remember it."
@@ -769,12 +853,13 @@ def remember(
     related: list[str] | None = None,
     source: str = "conversation",
     reason: str | None = None,
-    explicit_user_request: bool | None = None,
+    user_text: str = "",
 ) -> str:
     key = str(key or "").strip()
     value = str(value or "").strip()
     category = str(category or "notes")
     category = category if category in CATEGORIES else "notes"
+    has_consent = has_explicit_memory_consent(user_text, key, value)
     payload = {
         "value": value,
         "importance": importance,
@@ -783,7 +868,8 @@ def remember(
         "related": related,
         "source": source,
         "reason": reason,
-        "explicit_user_request": explicit_user_request,
+        "explicit_user_request": has_consent,
+        "_user_text": user_text,
     }
     _validate_memory_fact(category, key, payload)
     value = _truncate_value(value)
@@ -797,7 +883,7 @@ def remember(
             item for item in tombstones
             if isinstance(item, dict) and item.get("fingerprint") == fingerprint
         ] if isinstance(tombstones, list) else []
-        if matching and explicit_user_request is not True:
+        if matching and not has_consent:
             raise MemoryRejectedError(
                 "This memory was previously forgotten. Only store it again if the "
                 "user explicitly asks JARVIS to remember it."
