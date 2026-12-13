@@ -503,10 +503,6 @@ TOOL_DECLARATIONS = [
                 "related": {"type": "ARRAY", "items": {"type": "STRING"},
                             "description": "Related memory keys or topics"},
                 "reason": {"type": "STRING", "description": "Brief reason this is useful to remember"},
-                "explicit_user_request": {
-                    "type": "BOOLEAN",
-                    "description": "True only when the user's own message explicitly asks you to remember this fact",
-                },
             },
             "required": ["category", "key", "value"]
         }
@@ -756,6 +752,7 @@ class JarvisLive:
         self._telegram_pending_chats: set[int] = set()
         self._telegram_source_chat: int | None = None
         self._telegram_recent_output_files: list[str] = []
+        self._memory_user_text = ""
         self._briefing_sent    = False          # morning briefing fires once per process
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
         self._proactive        = ProactiveEngine()
@@ -1424,6 +1421,7 @@ class JarvisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        self._memory_user_text = str(text or "")
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1797,6 +1795,7 @@ class JarvisLive:
         )
         if files:
             parts += "\n\nPreviously received files in this Telegram conversation:\n" + "\n".join(files[-10:])
+        self._memory_user_text = text
         try:
             await self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": parts}]},
@@ -1816,6 +1815,7 @@ class JarvisLive:
         self._telegram_source_chat = chat_id
         self._telegram_pending_chats.add(chat_id)
         kind = str(meta.get("message_type") or "")
+        self._memory_user_text = str(meta.get("text") or "").strip()
         is_image = kind == "photo" or Path(path).suffix.lower() in {
             ".png", ".jpg", ".jpeg", ".webp"
         }
@@ -2296,7 +2296,7 @@ class JarvisLive:
                         project=args.get("project"),
                         related=args.get("related"),
                         reason=args.get("reason"),
-                        explicit_user_request=args.get("explicit_user_request"),
+                        user_text=getattr(self, "_memory_user_text", ""),
                     )
                 elif name == "forget_memory":
                     result = forget(args.get("query", ""), args.get("category"))
@@ -2866,6 +2866,7 @@ class JarvisLive:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 in_buf.append(txt)
+                                self._memory_user_text = " ".join(in_buf).strip()
                                 self._last_user_speech = time.monotonic()
 
                         if sc.turn_complete:
@@ -2947,6 +2948,10 @@ class JarvisLive:
                             function_responses=fn_responses
                         )
                         await self._flush_pending_vision()
+                    if (response.server_content
+                            and response.server_content.turn_complete
+                            and not response.tool_call):
+                        self._memory_user_text = ""
         except Exception as e:
             print(f"[JARVIS] ❌ Recv: {e}")
             traceback.print_exc()
@@ -3419,6 +3424,7 @@ class JarvisLive:
                 )
                 if not text:
                     continue
+                self._memory_user_text = str(text)
                 # Wait up to 8s for session to become ready after a wake
                 for _ in range(80):
                     if self.session:
