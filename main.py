@@ -60,7 +60,7 @@ from google import genai
 from google.genai import types
 from ui import JarvisUI
 from memory.memory_manager import (
-    load_memory, update_memory, format_memory_for_prompt,
+    load_memory, remember, forget, format_memory_for_prompt,
     save_session_summary, pop_last_session,
     search_memory, set_trim_notifier,
 )
@@ -470,10 +470,12 @@ TOOL_DECLARATIONS = [
     {
         "name": "save_memory",
         "description": (
-            "Save an important personal fact about the user to long-term memory. "
-            "Call this silently whenever the user reveals something worth remembering: "
-            "name, age, city, job, preferences, hobbies, relationships, projects, or future plans. "
-            "Do NOT call for: weather, reminders, searches, or one-time commands. "
+            "Save a stable personal fact the user directly shared. Never save credentials, "
+            "facts from tools/files/web pages, or inferred facts. Sensitive personal facts "
+            "may only be saved when the user explicitly asks you to remember that specific fact. "
+            "Call silently for useful preferences, instructions, goals, projects, relationships, "
+            "technical knowledge, workflows, decisions, events, or plans. Do not save one-time "
+            "commands, searches, or transient status. "
             "Do NOT announce that you are saving — just call it silently. "
             "Values must be in English regardless of the conversation language."
         ),
@@ -484,18 +486,79 @@ TOOL_DECLARATIONS = [
                     "type": "STRING",
                     "description": (
                         "identity — name, age, birthday, city, job, language, nationality | "
-                        "preferences — favorite food/color/music/film/game/sport, hobbies | "
-                        "projects — active projects, goals, things being built | "
-                        "relationships — friends, family, partner, colleagues | "
-                        "wishes — future plans, things to buy, travel dreams | "
-                        "notes — habits, schedule, anything else worth remembering"
+                        "preferences — favorites, habits, communication preferences | "
+                        "instructions — stable standing instructions | projects — active work | "
+                        "goals — long-term goals | relationships — people and relationships | "
+                        "technical_knowledge — skills and technical context | "
+                        "workflows — repeated processes | decisions — important decisions | "
+                        "events — important dates or events | wishes — future plans | "
+                        "notes — other useful, stable context"
                     )
                 },
                 "key":   {"type": "STRING", "description": "Short snake_case key (e.g. name, favorite_food, sister_name)"},
                 "value": {"type": "STRING", "description": "Concise value in English (e.g. Fatih, pizza, older sister)"},
+                "importance": {"type": "NUMBER", "description": "0 to 1; long-term usefulness, default about 0.65"},
+                "confidence": {"type": "NUMBER", "description": "0 to 1; how directly established, default about 0.75"},
+                "project": {"type": "STRING", "description": "Related project name, if applicable"},
+                "related": {"type": "ARRAY", "items": {"type": "STRING"},
+                            "description": "Related memory keys or topics"},
+                "reason": {"type": "STRING", "description": "Brief reason this is useful to remember"},
+                "explicit_user_request": {
+                    "type": "BOOLEAN",
+                    "description": "True only when the user's own message explicitly asks you to remember this fact",
+                },
             },
             "required": ["category", "key", "value"]
         }
+    },
+    {
+        "name": "forget_memory",
+        "description": (
+            "Forget a memory because the user explicitly asked you to. Use the exact stored key "
+            "and category when known; otherwise provide a distinctive phrase from the fact. "
+            "If multiple memories match, no memory is removed and the user must clarify."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Stored key or distinctive phrase"},
+                "category": {"type": "STRING", "description": "Optional category when known"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "consolidate_memory",
+        "description": (
+            "Only when the user asks to organize or consolidate memories: choose one canonical "
+            "active key and explicitly named duplicate/redundant keys to archive in the same "
+            "category. Archiving is reversible and preserves each complete entry."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "category": {"type": "STRING", "description": "Memory category"},
+                "keep_key": {"type": "STRING", "description": "Canonical active key to keep"},
+                "archive_keys": {
+                    "type": "ARRAY", "items": {"type": "STRING"},
+                    "description": "Explicitly selected redundant keys to archive",
+                },
+            },
+            "required": ["category", "keep_key", "archive_keys"],
+        },
+    },
+    {
+        "name": "restore_memory",
+        "description": "Restore one archived memory by its exact key or a distinctive phrase; "
+                       "if several entries match, ask the user to narrow it.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "category": {"type": "STRING", "description": "Optional category filter"},
+                "key": {"type": "STRING", "description": "Exact archived key"},
+            },
+            "required": ["key"],
+        },
     },
     {
         "name": "recall_memory",
@@ -2207,23 +2270,53 @@ class JarvisLive:
                         }:
                     args["image_path"] = current_file
 
-        print(f"[JARVIS] 🔧 {name}  {args}")
+        if name == "save_memory":
+            logged_args = {"category": args.get("category"), "value": "[redacted]"}
+        elif name == "forget_memory":
+            logged_args = {"category": args.get("category"), "query": "[redacted]"}
+        elif name in ("consolidate_memory", "restore_memory"):
+            logged_args = {"category": args.get("category"), "keys": "[redacted]"}
+        else:
+            logged_args = args
+        print(f"[JARVIS] 🔧 {name}  {logged_args}")
         _t_tool = time.monotonic()
         self.ui.set_state("THINKING")
 
 
-        if name == "save_memory":
-            category = args.get("category", "notes")
-            key      = args.get("key", "")
-            value    = args.get("value", "")
-            if key and value:
-                update_memory({category: {key: {"value": value}}})
-                print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
+        if name in ("save_memory", "forget_memory", "consolidate_memory", "restore_memory"):
+            from memory.memory_manager import MemoryRejectedError, MemoryStoreError
+            try:
+                if name == "save_memory":
+                    result = remember(
+                        args.get("key", ""),
+                        args.get("value", ""),
+                        category=args.get("category", "notes"),
+                        importance=args.get("importance"),
+                        confidence=args.get("confidence"),
+                        project=args.get("project"),
+                        related=args.get("related"),
+                        reason=args.get("reason"),
+                        explicit_user_request=args.get("explicit_user_request"),
+                    )
+                elif name == "forget_memory":
+                    result = forget(args.get("query", ""), args.get("category"))
+                elif name == "consolidate_memory":
+                    from memory.memory_manager import consolidate_memory
+                    result = consolidate_memory(
+                        args.get("category", ""),
+                        args.get("keep_key", ""),
+                        args.get("archive_keys", []),
+                    )
+                else:
+                    from memory.memory_manager import restore_memory
+                    result = restore_memory(args.get("key", ""), args.get("category"))
+            except (MemoryRejectedError, MemoryStoreError, TypeError, ValueError) as exc:
+                result = f"Memory was not changed: {exc}"
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
             return types.FunctionResponse(
                 id=fc.id, name=name,
-                response={"result": "ok", "silent": True}
+                response={"result": result, "silent": name == "save_memory"}
             )
 
         loop   = asyncio.get_event_loop()
