@@ -55,12 +55,45 @@ class MemoryManagerTests(unittest.TestCase):
             memory_manager.remember("api_key", "sample-secret-123", category="notes")
         with self.assertRaises(memory_manager.MemoryRejectedError):
             memory_manager.remember(
+                "api_key", "sample-secret-123", category="notes",
+                user_text="Please remember my API key sample-secret-123.",
+            )
+        with self.assertRaises(memory_manager.MemoryRejectedError):
+            memory_manager.remember(
                 "health_status", "The user has diabetes", category="notes",
+            )
+        with self.assertRaises(memory_manager.MemoryRejectedError):
+            memory_manager.update_memory({
+                "notes": {
+                    "health_status": {
+                        "value": "The user has diabetes",
+                        "explicit_user_request": True,
+                    }
+                }
+            })
+        with self.assertRaises(memory_manager.MemoryRejectedError):
+            memory_manager.remember(
+                "health_status", "The user has diabetes", category="notes",
+                user_text="I was diagnosed with diabetes.",
+            )
+        with self.assertRaises(memory_manager.MemoryRejectedError):
+            memory_manager.remember(
+                "health_status", "The user has diabetes", category="notes",
+                user_text=(
+                    "Please remember my favorite color is blue. "
+                    "I was diagnosed with diabetes."
+                ),
+            )
+        with self.assertRaises(memory_manager.MemoryRejectedError):
+            memory_manager.remember(
+                "political_affiliation", "The user supports Party X",
+                category="notes",
+                user_text="Please remember my political affiliation.",
             )
 
         memory_manager.remember(
             "health_status", "The user has diabetes", category="notes",
-            explicit_user_request=True,
+            user_text="Please remember that my health status is diabetes.",
         )
         self.assertIn(
             "health_status",
@@ -79,7 +112,8 @@ class MemoryManagerTests(unittest.TestCase):
             )
 
         memory_manager.remember(
-            "coffee", "black", category="preferences", explicit_user_request=True,
+            "coffee", "black", category="preferences",
+            user_text="Please remember that my coffee is black.",
         )
         memory = memory_manager.load_memory()
         self.assertEqual(memory["preferences"]["coffee"]["value"], "black")
@@ -165,7 +199,7 @@ class MemoryManagerTests(unittest.TestCase):
             "importance": 0.9,
             "confidence": 0.95,
             "explicit_user_request": True,
-            "consent_at": "2026-01-01T00:00:00+00:00",
+            "consent_at": "2026-01-03T00:00:00+00:00",
         }
         stale_delta = {
             "op": "set", "category": category, "key": key, "value": value,
@@ -181,7 +215,11 @@ class MemoryManagerTests(unittest.TestCase):
         self.assertNotIn(key, after_stale[category])
         self.assertEqual(after_stale["tombstones"], [tombstone])
 
-        fresh_entry = dict(stale_entry, consent_at="2026-01-03T00:00:00+00:00")
+        fresh_entry = dict(
+            stale_entry,
+            consent_at="2026-01-03T00:00:01+00:00",
+            consent_verified_by="user_message",
+        )
         runtime.state = State([dict(stale_delta, data=fresh_entry)])
         runtime._merge_memory({
             category: {},
@@ -190,6 +228,38 @@ class MemoryManagerTests(unittest.TestCase):
         after_fresh = memory_manager.load_memory()
         self.assertEqual(after_fresh[category][key]["importance"], 0.9)
         self.assertEqual(after_fresh["tombstones"], [])
+
+    def test_cloud_save_requires_consent_in_raw_telegram_message(self):
+        from core.cloud import ToolBox
+
+        class State:
+            def __init__(self):
+                self.deltas = []
+
+            def add_memory_delta(self, *args, **kwargs):
+                self.deltas.append((args, kwargs))
+
+        runtime = object.__new__(ToolBox)
+        runtime.state = State()
+        args = {
+            "category": "notes",
+            "key": "health_status",
+            "value": "The user has diabetes",
+            "explicit_user_request": True,
+        }
+        with self.assertRaises(memory_manager.MemoryRejectedError):
+            runtime._t_save_memory(args, {"user_text": "I was diagnosed with diabetes."})
+        self.assertNotIn("health_status", memory_manager.load_memory()["notes"])
+
+        result = runtime._t_save_memory(
+            args,
+            {"user_text": "Please remember that my health status is diabetes."},
+        )
+        self.assertIn("saved silently", result)
+        self.assertTrue(runtime.state.deltas)
+        self.assertTrue(
+            memory_manager.load_memory()["notes"]["health_status"]["explicit_user_request"]
+        )
 
     def test_corrupt_store_is_backed_up_before_a_successful_replacement(self):
         self.path.write_text("{invalid json", encoding="utf-8")
