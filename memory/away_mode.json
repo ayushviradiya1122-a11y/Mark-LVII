@@ -1,0 +1,41 @@
+{
+  "active": false,
+  "modules": {
+    "input_activity": "active",
+    "windows_session": "active",
+    "usb_devices": "active",
+    "network": "active",
+    "remote_session": "limited",
+    "local_alert": "active",
+    "telegram_notifications": "active"
+  },
+  "unresolved_alerts": [],
+  "activated_at": "2026-11-23T16:07:50+05:30",
+  "chat_id": 7991217522,
+  "user_id": 7991217522,
+  "last_heartbeat": "2026-12-05T22:43:28+05:30",
+  "last_detected_activity": "2026-12-05T22:43:32+05:30",
+  "last_event": {
+    "event_id": "5aa1e577e2c44fe4a83f19022733aee9",
+    "_epoch": 1796490812.3731275,
+    "name": "Sustained local input activity",
+    "event_type": "sustained_local_input_activity",
+    "timestamp": "2026-12-05T22:43:32+05:30",
+    "source": "Windows input polling",
+    "risk": 2,
+    "severity": "WARNING",
+    "details": "Keyboard samples=0; mouse movement samples=19. This indicates activity, not a confirmed person or intrusion.",
+    "confidence": "medium",
+    "automated_action": "",
+    "processing_status": "processed",
+    "notification_status": "delivered",
+    "gui_status": "shown",
+    "away_mode_state": "active",
+    "synthetic": false
+  },
+  "deactivated_at": "2026-12-05T22:43:47+05:30",
+  "last_gui_delivery": "2026-12-05T22:43:32+05:30",
+  "telegram_channel_status": "connected",
+  "last_telegram_delivery": "2026-12-05T22:43:32+05:30",
+  "last_error": "TimeoutError: "
+}
