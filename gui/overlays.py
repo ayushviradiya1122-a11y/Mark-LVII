@@ -4,6 +4,7 @@ Split out of ui.py in Mark LVII; behaviour unchanged."""
 from __future__ import annotations
 
 import json
+import html
 import math
 import os
 import platform
@@ -1073,6 +1074,12 @@ class AudioDeviceOverlay(_HudOverlay):
             self.picked.emit()
 
 
+_MEMORY_PRIVACY_STATEMENT = (
+    "Stored locally in memory/long_term.json. If a device is paired and cloud "
+    "synchronization is enabled, memory may sync to that device."
+)
+
+
 class MemoryOverlay(_HudOverlay):
     """Everything JARVIS has stored about you, and when it learned it.
 
@@ -1179,9 +1186,9 @@ class MemoryOverlay(_HudOverlay):
 
         rows = all_entries_for_ui()
 
-        cap = QLabel(f"{len(rows)} stored facts — newest first. "
-                     f"Nothing here is sent anywhere; it lives in "
-                     f"memory/long_term.json on this machine.")
+        cap = QLabel(
+            f"{len(rows)} stored facts — newest first. {_MEMORY_PRIVACY_STATEMENT}"
+        )
         cap.setWordWrap(True)
         cap.setFont(hud_font(7))
         cap.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -1207,14 +1214,22 @@ class MemoryOverlay(_HudOverlay):
 
             for r in rows:
                 line = QHBoxLayout(); line.setSpacing(6)
-                txt = QLabel(f"<b>{r['key'].replace('_', ' ')}</b> "
-                             f"<span style='color:{C.TEXT_MED}'>— {r['value']}</span>")
+                key_text = html.escape(r["key"].replace("_", " "))
+                value_text = html.escape(r["value"])
+                project = html.escape(str(r.get("project") or ""))
+                scope = f" [{project}]" if project else ""
+                txt = QLabel(f"<b>{key_text}</b>{scope} "
+                             f"<span style='color:{C.TEXT_MED}'>— {value_text}</span>")
                 txt.setWordWrap(True)
                 txt.setFont(hud_font(8))
                 txt.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
                 line.addWidget(txt, 1)
 
-                meta = QLabel(f"{r['category'][:4]} · {r['updated'] or '—'}")
+                meta = QLabel(
+                    f"{r['category'][:4]} · {r['updated'] or '—'} · "
+                    f"confidence {r['confidence']:.0%}"
+                    + (f" · {r['history_count']} prior" if r["history_count"] else "")
+                )
                 meta.setFont(hud_font(7))
                 meta.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
                 line.addWidget(meta)
