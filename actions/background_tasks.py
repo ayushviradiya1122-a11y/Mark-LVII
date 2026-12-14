@@ -36,13 +36,7 @@ def _minutes(task: dict) -> str:
 
 
 def _row(t: dict) -> str:
-    collaboration = t.get("collaboration") or {}
-    assignments = collaboration.get("assignments") or []
-    team = ""
-    if assignments:
-        completed = sum(1 for a in assignments if a.get("status") == "completed")
-        team = f" · team {completed}/{len(assignments)}"
-    return f"{t['id']} [{t['status']}] {t['agent']} · {t['title']}{team} · {_minutes(t)}"
+    return f"{t['id']} [{t['status']}] {t['agent']} · {t['title']} · {_minutes(t)}"
 
 
 def background_tasks(parameters: dict, player=None) -> str:
@@ -74,13 +68,11 @@ def background_tasks(parameters: dict, player=None) -> str:
                     extra["telegram"] = {}
             t = eng.start(task, agent=a.get("agent") or "general", minutes=a.get("minutes"),
                           deliver=a.get("deliver") or "voice", not_before=not_before, files=files,
-                          origin="telegram" if extra else "desk", extra=extra,
-                          collaboration=a.get("collaboration") or "auto")
+                          origin="telegram" if extra else "desk", extra=extra)
         except ValueError as e:
             return outcome.failed("background_tasks", str(e))
         starts = time.strftime("%Y-%m-%d %H:%M", time.localtime(not_before)) if not_before else "now"
         return outcome.started("background_tasks", task_id=t["id"], agent=t["agent"],
-                               collaboration=(t.get("collaboration") or {}).get("requested", "single"),
                                minutes=t["budget"]["minutes"], starts=starts,
                                note="the result is announced when it is done; the conversation "
                                     "carries on meanwhile")
@@ -90,87 +82,32 @@ def background_tasks(parameters: dict, player=None) -> str:
                          for p in eng.agents(reload=True).values())
 
     if action == "list":
-        rows = [_row(t) for t in eng.list(100) if not t.get("parent_id")][:10]
+        rows = [_row(t) for t in eng.list(10)]
         return "\n".join(rows) if rows else "No background tasks yet."
 
     tid = str(a.get("task_id") or "").strip()
-    tasks = [t for t in eng.list(100) if not t.get("parent_id")]
+    tasks = eng.list(50)
     if tid:
         task = eng.get(tid)
     else:
         # No id: the task this most plausibly means — the latest still running,
         # or for a result, the latest at all.
-        pool = tasks if action in ("result", "assignments", "assignment_result", "revise") \
-            else [t for t in tasks if t["status"] in ACTIVE]
+        pool = tasks if action == "result" else [t for t in tasks if t["status"] in ACTIVE]
         task = pool[0] if pool else None
     if task is None:
         return outcome.failed("background_tasks", "no such task" if tid else "there is no task to act on")
 
     if action == "status":
         recent = [e["text"] for e in task.get("events") or [] if e["kind"] in ("progress", "tool")][-4:]
-        assignments = (task.get("collaboration") or {}).get("assignments") or []
-        counts = {
-            "total": len(assignments),
-            "completed": sum(1 for item in assignments if item.get("status") == "completed"),
-            "running": sum(1 for item in assignments if item.get("status") == "running"),
-            "failed": sum(1 for item in assignments
-                          if item.get("status") in ("failed", "blocked", "cancelled")),
-            "stage": (task.get("collaboration") or {}).get("stage"),
-        }
         return outcome.done("background_tasks", task_id=task["id"], status=task["status"],
                             agent=task["agent"], title=task["title"], time=_minutes(task),
                             rounds=f"{task['used']['rounds']}/{task['budget']['rounds']}",
-                            team=counts if assignments else None,
                             recent=" | ".join(recent) or None, error=task.get("error") or None)
-    if action == "assignments":
-        assignments = (task.get("collaboration") or {}).get("assignments") or []
-        if not assignments:
-            return outcome.failed("background_tasks", "that task has no agent assignments")
-        rows = [f"{item['id']} [{item.get('status', 'pending')}] {item.get('agent', '')}: "
-                f"{item.get('objective', '')}"
-                + (f" — {item['progress']}" if item.get("progress") else "")
-                + (f" — error: {item['error']}" if item.get("error") else "")
-                for item in assignments]
-        return "\n".join(rows)
-    if action == "assignment_result":
-        assignment_id = str(a.get("assignment_id") or "").strip()
-        item = next((x for x in (task.get("collaboration") or {}).get("assignments") or []
-                     if x.get("id") == assignment_id), None)
-        if not item:
-            return outcome.failed("background_tasks", "no assignment with that id")
-        if not item.get("result"):
-            return outcome.done("background_tasks", assignment_id=assignment_id,
-                                status=item.get("status"), note="no result is available yet",
-                                error=item.get("error") or None)
-        return (outcome.done("background_tasks", assignment_id=assignment_id,
-                             status=item.get("status"), report=item.get("report") or None)
-                + "\n" + outcome.untrusted("agent-result", str(item["result"])[:12_000]))
-    if action == "steer_assignment":
-        assignment_id = str(a.get("assignment_id") or "").strip()
-        item = next((x for x in (task.get("collaboration") or {}).get("assignments") or []
-                     if x.get("id") == assignment_id), None)
-        if not item:
-            return outcome.failed("background_tasks", "no assignment with that id")
-        ok = eng.steer(item.get("task_id") or "", a.get("note") or "")
-        return (outcome.done("background_tasks", assignment_id=assignment_id, note_added=True)
-                if ok else outcome.failed("background_tasks",
-                                          "needs a running assignment and an instruction"))
-    if action == "stop_assignment":
-        assignment_id = str(a.get("assignment_id") or "").strip()
-        item = next((x for x in (task.get("collaboration") or {}).get("assignments") or []
-                     if x.get("id") == assignment_id), None)
-        if not item:
-            return outcome.failed("background_tasks", "no assignment with that id")
-        ok = eng.cancel(item.get("task_id") or "")
-        return (outcome.done("background_tasks", assignment_id=assignment_id, cancelled=True)
-                if ok else outcome.failed("background_tasks", "that assignment is not running"))
     if action == "result":
-        if task["status"] != "done" and not task.get("result"):
+        if task["status"] != "done":
             return outcome.done("background_tasks", task_id=task["id"], status=task["status"],
                                 note="not finished yet")
-        details = outcome.done("background_tasks", task_id=task["id"], status=task["status"],
-                               report=task.get("report") or None, error=task.get("error") or None)
-        return (details
+        return (outcome.done("background_tasks", task_id=task["id"], report=task.get("report") or None)
                 + "\n" + outcome.untrusted("task-result", (task.get("result") or "")[:12_000]))
     if action == "finish":
         ok = eng.cancel(task["id"], finish=True)
@@ -185,12 +122,6 @@ def background_tasks(parameters: dict, player=None) -> str:
         ok = eng.steer(task["id"], a.get("note") or "")
         return (outcome.done("background_tasks", task_id=task["id"], note_added=True)
                 if ok else outcome.failed("background_tasks", "needs a running task and a note"))
-    if action == "revise":
-        ok = eng.revise(task["id"], a.get("note") or "")
-        return (outcome.started("background_tasks", task_id=task["id"],
-                                note="the coordinator is revising the saved agent results")
-                if ok else outcome.failed("background_tasks",
-                                          "revision requires a completed team task and is limited to one"))
     return outcome.failed("background_tasks", f"unknown action '{action}'")
 
 
@@ -209,16 +140,10 @@ TOOL = {
         "'YYYY-MM-DD HH:MM' or 'HH:MM' local time ('tonight at 2' -> '02:00'); file_path = a file to "
         "work from. After start, say in one short sentence that it is under way — the result is "
         "announced by itself when done. "
-        "list = the tasks and their state; status = how one is going; assignments = inspect a "
-        "team's work; assignment_result = read one agent's output; stop_assignment = stop one agent; "
-        "steer_assignment = give one running agent an instruction; "
-        "result = a finished task's result; finish = stop now and write up what was found; "
-        "cancel = stop without a result; "
-        "steer = add an instruction to a running task; revise = request one bounded revision "
-        "of a completed team result; agents = the available agents. "
-        "For start, collaboration auto lets JARVIS choose one agent or a team; single disables "
-        "delegation; team requests collaboration when useful. task_id may be left empty to mean "
-        "the latest task."),
+        "list = the tasks and their state; status = how one is going; result = a finished task's "
+        "result; finish = stop now and write up what was found; cancel = stop without a result; "
+        "steer = add an instruction to a running task (note); agents = the available agents. "
+        "task_id may be left empty to mean the latest task."),
     "brief": "Hands long work (research, reports) to a background agent: start, list, status, "
              "result, finish, cancel, steer.",
     "tier": "core",
@@ -226,21 +151,16 @@ TOOL = {
         "type": "OBJECT",
         "properties": {
             "action": {"type": "STRING",
-                       "enum": ["start", "list", "status", "result", "finish", "cancel", "steer",
-                                "revise", "agents", "assignments", "assignment_result",
-                                "stop_assignment", "steer_assignment"]},
+                       "enum": ["start", "list", "status", "result", "finish", "cancel", "steer", "agents"]},
             "task": {"type": "STRING", "description": "for start: the whole task, self-contained"},
-            "agent": {"type": "STRING", "description": "for start: preferred fallback agent"},
-            "collaboration": {"type": "STRING", "enum": ["auto", "single", "team"],
-                              "description": "for start: automatically choose one agent or a team"},
+            "agent": {"type": "STRING", "description": "for start: researcher | general"},
             "minutes": {"type": "INTEGER", "description": "for start: time budget in minutes"},
             "at": {"type": "STRING", "description": "for start: when to begin, local time"},
             "deliver": {"type": "STRING", "enum": ["voice", "panel", "silent"],
                         "description": "for start: how to announce the result (default voice)"},
             "file_path": {"type": "STRING", "description": "for start: a file to work from"},
             "task_id": {"type": "STRING"},
-            "assignment_id": {"type": "STRING"},
-            "note": {"type": "STRING", "description": "for steer/steer_assignment/revise: the instruction"},
+            "note": {"type": "STRING", "description": "for steer: the new instruction"},
         },
         "required": ["action"],
     },
