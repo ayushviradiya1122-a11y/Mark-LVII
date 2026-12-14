@@ -1028,11 +1028,7 @@ class Brain:
 # inside the workspace, so an injected "summarise config/api_keys.json" cannot
 # leak a key, and its "run code" action is closed.
 
-_CATEGORIES = (
-    "identity", "preferences", "instructions", "projects", "goals",
-    "relationships", "technical_knowledge", "workflows", "decisions",
-    "events", "wishes", "notes",
-)
+_CATEGORIES = ("identity", "preferences", "projects", "relationships", "wishes", "notes")
 _BORROWED = ("web_search", "file_processor")
 _READS_OUTSIDE = {"web_search", "file_processor"}
 _JOB_TOOLS = {"recall_memory", "web_search", "file_processor", "workspace", "server_status"}
@@ -1040,47 +1036,15 @@ _JOB_TOOLS = {"recall_memory", "web_search", "file_processor", "workspace", "ser
 _DECLS = [
     {"name": "save_memory",
      "description": "Save an important personal fact about the user to long-term memory, silently, "
-                    "only when directly shared by the user. Never save credentials, tool/file/web "
-                    "content, or inferences. Sensitive personal facts require an explicit request "
-                    "to remember that fact. Values in English.",
+                    "whenever they reveal one. Shared with the desktop body. Values in English.",
      "parameters": {"type": "OBJECT", "properties": {
          "category": {"type": "STRING", "enum": list(_CATEGORIES)},
          "key": {"type": "STRING", "description": "short snake_case key"},
-         "value": {"type": "STRING"},
-         "importance": {"type": "NUMBER"},
-         "confidence": {"type": "NUMBER"},
-         "project": {"type": "STRING"},
-         "related": {"type": "ARRAY", "items": {"type": "STRING"}},
-         "reason": {"type": "STRING"}},
-         "required": ["category", "key", "value"]}},
+         "value": {"type": "STRING"}}, "required": ["category", "key", "value"]}},
     {"name": "recall_memory",
      "description": "Look up a stored fact about the user that is not in the memory block — call "
                     "it before saying you do not know something personal. Empty query lists all.",
      "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}}},
-    {"name": "forget_memory",
-     "description": "Forget a memory because the user explicitly asked. Give its exact key or a "
-                    "distinctive phrase; if several facts match, no memory is removed and the user "
-                    "must clarify.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "query": {"type": "STRING"},
-         "category": {"type": "STRING", "enum": list(_CATEGORIES)}},
-         "required": ["query"]}},
-    {"name": "consolidate_memory",
-     "description": "Only when the user asks to organize memories. Keep one selected key and archive "
-                    "the explicitly named redundant keys in the same category. Every archived entry "
-                    "remains complete and can be restored.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "category": {"type": "STRING", "enum": list(_CATEGORIES)},
-         "keep_key": {"type": "STRING"},
-         "archive_keys": {"type": "ARRAY", "items": {"type": "STRING"}}},
-         "required": ["category", "keep_key", "archive_keys"]}},
-    {"name": "restore_memory",
-     "description": "Restore one archived memory by its exact key or a distinctive phrase; if "
-                    "several entries match, ask the user to narrow it.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "category": {"type": "STRING", "enum": list(_CATEGORIES)},
-         "key": {"type": "STRING"}},
-         "required": ["key"]}},
     {"name": "home_computer",
      "description": "The one bridge to the user's own computer. status = is it on, can it be "
                     "woken; wake = turn it on remotely; command = hand a request to the assistant "
@@ -1215,15 +1179,7 @@ class ToolBox:
         from core import outcome
 
         args = dict(args or {})
-        if name == "save_memory":
-            logged_args = {"category": args.get("category"), "value": "[redacted]"}
-        elif name == "forget_memory":
-            logged_args = {"category": args.get("category"), "query": "[redacted]"}
-        elif name in ("consolidate_memory", "restore_memory"):
-            logged_args = {"category": args.get("category"), "keys": "[redacted]"}
-        else:
-            logged_args = args
-        self.rt.log(f"[Tool] {name} {json.dumps(logged_args, ensure_ascii=False)[:200]}")
+        self.rt.log(f"[Tool] {name} {json.dumps(args, ensure_ascii=False)[:200]}")
         if ctx.get("origin") != "telegram" and name not in _JOB_TOOLS:
             return outcome.failed(name, "background work cannot use this tool")
         try:
@@ -1248,7 +1204,7 @@ class ToolBox:
 
     def _t_save_memory(self, a, ctx):
         from core import outcome
-        from memory.memory_manager import load_memory, remember
+        from memory.memory_manager import update_memory
         # The third wall. A fact saved here syncs into the desktop's memory and
         # from there into its system prompt on every session — so a web page
         # read in this turn must not be able to plant one. Only what the user
@@ -1261,70 +1217,9 @@ class ToolBox:
         key, value = str(a.get("key") or "").strip(), str(a.get("value") or "").strip()
         if not key or not value:
             return "key and value are required"
-        remember(
-            key, value, category=cat,
-            importance=a.get("importance"),
-            confidence=a.get("confidence"),
-            project=a.get("project"),
-            related=a.get("related"),
-            reason=a.get("reason"),
-            user_text=ctx.get("user_text", ""),
-        )
-        memory = load_memory()
-        entry = memory.get(cat, {}).get(key, {})
-        self.state.add_memory_delta("set", cat, key, value, data=entry)
+        update_memory({cat: {key: {"value": value}}})
+        self.state.add_memory_delta("set", cat, key, value)
         return "ok (saved silently — do not mention it)"
-
-    def _t_forget_memory(self, a, ctx):
-        from memory.memory_manager import forget, load_memory
-        query = str(a.get("query") or "").strip()
-        category = a.get("category")
-        result = forget(query, category)
-        if result.startswith("Forgotten:"):
-            cat, key = result.partition(": ")[2].split("/", 1)
-            memory = load_memory()
-            tombstone = next(
-                (item for item in reversed(memory.get("tombstones", []))
-                 if isinstance(item, dict) and item.get("category") == cat
-                 and item.get("key") == key),
-                {},
-            )
-            self.state.add_memory_delta("forget", cat, key, data={"tombstone": tombstone})
-        return result
-
-    def _t_consolidate_memory(self, a, ctx):
-        from memory.memory_manager import consolidate_memory, load_memory
-        category = a.get("category")
-        keep_key = str(a.get("keep_key") or "").strip()
-        archive_keys = a.get("archive_keys") or []
-        result = consolidate_memory(category, keep_key, archive_keys)
-        memory = load_memory()
-        records = [
-            item for item in memory.get("archive", [])
-            if isinstance(item, dict) and item.get("category") == category
-            and item.get("archived_into") == keep_key
-            and item.get("key") in archive_keys
-        ]
-        self.state.add_memory_delta(
-            "consolidate", category, keep_key,
-            data={"records": records, "keeper": memory[category][keep_key]},
-        )
-        return result
-
-    def _t_restore_memory(self, a, ctx):
-        from memory.memory_manager import load_memory, restore_memory
-        category = a.get("category")
-        query = str(a.get("key") or "").strip()
-        result = restore_memory(query, category)
-        if result.startswith("Restored:"):
-            category, key = result.partition(": ")[2].split("/", 1)
-            entry = load_memory().get(category, {}).get(key, {})
-            self.state.add_memory_delta(
-                "restore", category, key,
-                str(entry.get("value") or "") if isinstance(entry, dict) else "",
-                data={"entry": entry},
-            )
-        return result
 
     def _t_recall_memory(self, a, ctx):
         from memory.memory_manager import search_memory
@@ -2126,11 +2021,7 @@ class Runtime:
             try:
                 final, turns = self.brain.run(
                     self.state.history(conv), text, tools=is_message,
-                    ctx={
-                        "chat": chat,
-                        "origin": "telegram" if is_message else "event",
-                        "user_text": text if is_message else "",
-                    },
+                    ctx={"chat": chat, "origin": "telegram" if is_message else "event"},
                     on_text=lambda t, _final: self.telegram.reply(chat, t, name))
                 self.state.save_history(conv, turns)
                 if is_message and final:
@@ -2677,9 +2568,7 @@ class Runtime:
     def _merge_memory(self, desk: dict, acked: int) -> None:
         """The desk's memory is the base; what the cloud learnt since the desk last
         acknowledged is laid on top, and the cloud's own watch list is kept."""
-        from memory.memory_manager import (
-            _memory_fingerprint, _normalise_related, load_memory, save_memory,
-        )
+        from memory.memory_manager import load_memory, save_memory
         merged = dict(desk)
         cloud_mon = load_memory().get("monitors") or {}
         # Which topics exist is the desk's list — so a topic removed there stays
@@ -2707,88 +2596,9 @@ class Runtime:
                 continue
             cat = merged.setdefault(d["category"], {})
             if d["op"] == "set":
-                entry = d.get("data") if isinstance(d.get("data"), dict) else {}
-                entry = entry or {"value": d["value"], "updated": d["updated"]}
-                tombstones = merged.get("tombstones", [])
-                fingerprint = _memory_fingerprint(
-                    d["category"], d["key"], entry.get("value", d.get("value", ""))
-                )
-                matching_tombstones = [
-                    item for item in tombstones
-                    if isinstance(item, dict) and item.get("fingerprint") == fingerprint
-                ] if isinstance(tombstones, list) else []
-                latest_forgotten = max(
-                    (str(item.get("forgotten_at") or "") for item in matching_tombstones),
-                    default="",
-                )
-                if matching_tombstones and (
-                    entry.get("explicit_user_request") is not True
-                    or entry.get("consent_verified_by") != "user_message"
-                    or str(entry.get("consent_at") or "") <= latest_forgotten
-                ):
-                    continue
-                cat[d["key"]] = entry
-                if matching_tombstones and isinstance(tombstones, list):
-                    merged["tombstones"] = [
-                        item for item in tombstones
-                        if not (isinstance(item, dict)
-                                and item.get("fingerprint") == fingerprint)
-                    ]
-            elif d["op"] == "forget":
+                cat[d["key"]] = {"value": d["value"], "updated": d["updated"]}
+            else:
                 cat.pop(d["key"], None)
-                tombstone = (d.get("data") or {}).get("tombstone")
-                if isinstance(tombstone, dict):
-                    merged.setdefault("tombstones", []).append(tombstone)
-                    merged["tombstones"] = merged["tombstones"][-500:]
-            elif d["op"] == "consolidate":
-                data = d.get("data") or {}
-                records = data.get("records", [])
-                if isinstance(records, list):
-                    archive = merged.setdefault("archive", [])
-                    if not isinstance(archive, list):
-                        archive = []
-                        merged["archive"] = archive
-                    known = {
-                        (item.get("category"), item.get("key"), item.get("archived_at"))
-                        for item in archive if isinstance(item, dict)
-                    }
-                    for record in records:
-                        if not isinstance(record, dict):
-                            continue
-                        marker = (
-                            record.get("category"), record.get("key"),
-                            record.get("archived_at"),
-                        )
-                        if marker not in known:
-                            archive.append(record)
-                            known.add(marker)
-                        archived_key = record.get("key")
-                        if cat.get(archived_key) == record.get("entry"):
-                            cat.pop(archived_key, None)
-                keeper = cat.get(d["key"])
-                if isinstance(keeper, dict):
-                    archived_keeper = data.get("keeper")
-                    aliases = archived_keeper.get("related", []) \
-                        if isinstance(archived_keeper, dict) else []
-                    keeper["related"] = _normalise_related(
-                        _normalise_related(keeper.get("related", []))
-                        + _normalise_related(aliases)
-                    )
-                elif isinstance(data.get("keeper"), dict):
-                    cat[d["key"]] = data["keeper"]
-            elif d["op"] == "restore":
-                data = d.get("data") or {}
-                entry = data.get("entry")
-                if isinstance(entry, dict) and d["key"] not in cat:
-                    cat[d["key"]] = entry
-                    archive = merged.get("archive", [])
-                    if isinstance(archive, list):
-                        merged["archive"] = [
-                            item for item in archive
-                            if not (isinstance(item, dict)
-                                    and item.get("category") == d["category"]
-                                    and item.get("key") == d["key"])
-                        ]
         merged["monitors"] = monitors
         save_memory(merged)
 
