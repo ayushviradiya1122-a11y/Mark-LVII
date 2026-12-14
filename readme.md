@@ -216,8 +216,21 @@ in the content panel, and written to `reports/` as Markdown.
 | **You stay in charge** | *"how is it going"*, *"that's enough, write it up"*, *"stop it"*, *"also look at prices in euros"* |
 
 Agents are **Markdown files** in `agents/`. The frontmatter says which tools the
-agent may use and how long it may run; the body is its instructions. `general.md`
-and `researcher.md` ship; a third is one more file.
+agent may use and how long it may run; the body is its instructions. The shipped
+roles include general, researcher, analyst, developer, writer, coordinator, and
+reviewer.
+
+**Multi-agent coordination:** new background tasks default to `auto`: a bounded
+coordinator chooses one agent for simple work or creates up to five focused
+assignments for work that benefits from a team. Dependencies run only after
+their prerequisites finish; independent assignments use the existing task
+scheduler and concurrency limit. Each assignment has its own saved conversation
+and task folder. The coordinator synthesizes results, records disagreements and
+failures, and asks a separate reviewer role to check the draft. One correction
+attempt is allowed. Use `collaboration: single` to opt out or `team` to request
+collaboration when useful. `assignments`, `assignment_result`, and
+`stop_assignment` inspect or control team work; `revise` requests one bounded
+revision of a completed team result.
 
 **What a background agent may never do**, enforced in code rather than asked for in a prompt:
 
@@ -931,7 +944,12 @@ Mark LVII/
 │   └── metrics.py            # CPU / RAM / GPU / network readings
 ├── agents/                   # Background agents, one Markdown file each
 │   ├── general.md            # Everyday long work
-│   └── researcher.md         # Deep research (mode: research)
+│   ├── researcher.md         # Deep research (mode: research)
+│   ├── analyst.md            # Compare findings and identify gaps
+│   ├── developer.md          # Software analysis within supplied files
+│   ├── writer.md             # Produce deliverables from supplied findings
+│   ├── coordinator.md        # Plan and synthesize team work
+│   └── reviewer.md           # Independently critique a proposed result
 ├── reports/                  # Finished task reports, Markdown (git-ignored)
 ├── setup.py                  # OS-aware installer (skips wrong-OS dependencies, checks your Python)
 ├── .gitignore                # Keeps your API key, TLS key and memories out of the repository
@@ -1016,6 +1034,7 @@ Mark LVII/
 ├── core/
 │   ├── tasks/                # The background task engine
 │   │   ├── engine.py         # Queue, workers, budgets, checkpoints, resume, cancel / finish / steer
+│   │   ├── collaboration.py  # Bounded coordinator, assignments, synthesis, review
 │   │   ├── research.py       # Deep research stages; quotes checked against saved pages
 │   │   ├── agents.py         # Reads agents/*.md
 │   │   ├── tools.py          # What an agent may use — nothing that acts
