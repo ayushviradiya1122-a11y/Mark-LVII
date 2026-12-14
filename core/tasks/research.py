@@ -54,7 +54,7 @@ from urllib.parse import urldefrag
 
 from core import outcome
 from core.tasks.brain import NoModel
-from core.tasks.engine import QUOTA_WAIT, _MAX_TOOL_CALLS_PER_TURN, trim_turns
+from core.tasks.engine import QUOTA_WAIT, trim_turns
 
 MAX_SUBQ = 8
 MAX_GAPS = 3
@@ -514,13 +514,11 @@ Investigate ONE question from the plan.
                 self._progress(reply["text"])
 
             results, closed = [], False
-            for index, call in enumerate(calls):
+            for call in calls:
                 if self.flags["cancel"] or self.flags["halt"]:
                     break
                 name, args = call["name"], call.get("args") or {}
-                if index >= _MAX_TOOL_CALLS_PER_TURN:
-                    res = outcome.failed(name, "per-turn tool-call limit reached")
-                elif name == "record_finding":
+                if name == "record_finding":
                     res = self._record(sid, args)
                 elif name == "subquestion_done":
                     res, closed = self._close(sid, args, wrap, spent_here / max(1.0, allot_s))
