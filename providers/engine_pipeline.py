@@ -107,17 +107,11 @@ class PipelineEngine:
     """STT -> LLM -> TTS, wearing the Live session's interface."""
 
     def __init__(self, llm, stt=None, tts=None, *, config=None,
-                 log=None, history_chars: int | None = None):
+                 log=None, history_chars: int = _DEFAULT_HISTORY_CHARS):
         self._llm = llm
         self._stt = stt
         self._tts = tts
         self._log = log or (lambda m: None)
-        if history_chars is None:
-            context_window = getattr(llm, "context_window", None)
-            history_chars = (
-                min(max(int(context_window * 1.6), 1_000), 400_000)
-                if context_window else _DEFAULT_HISTORY_CHARS
-            )
         self._history_chars = history_chars
 
         self.caps = dict(DEFAULT_CAPS)
