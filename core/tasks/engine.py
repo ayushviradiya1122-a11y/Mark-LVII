@@ -43,12 +43,13 @@ from core.tasks import agents as agent_profiles
 from core.tasks.brain import NoModel
 from core.tasks.store import TaskStore, new_id
 
-ACTIVE = ("queued", "scheduled", "running", "waiting_quota")
+ACTIVE = ("queued", "scheduled", "running", "waiting_quota", "waiting")
 MAX_ATTEMPTS = 3
 QUOTA_WAIT = 300                 # seconds a task sleeps when no model answered
 _RESULT_CAP = 40_000
 _CONTEXT_CHARS = 160_000         # past this, old tool results are shortened
 _KEEP_RECENT_TOOL_TURNS = 8
+_MAX_TOOL_CALLS_PER_TURN = 8
 
 _WORKER_RULES = """
 [HOW YOU WORK]
@@ -191,7 +192,10 @@ class TaskEngine:
     # ── the public surface ───────────────────────────────────────────────────
     def start(self, task: str, agent: str = "general", minutes=None, rounds=None,
               deliver: str = "voice", origin: str = "desk", not_before: float = 0.0,
-              files=None, title: str = "", extra: dict | None = None) -> dict:
+              files=None, title: str = "", extra: dict | None = None,
+              collaboration: str = "single", parent_id: str = "",
+              assignment_id: str = "", depends_on=None, _task_id: str = "",
+              _wake: bool = True) -> dict:
         """`extra` is the caller's own bookkeeping, kept on the task and never read
         here — the cloud body keeps which chat a task reports to. It cannot
         overwrite a field the engine owns."""
@@ -201,14 +205,29 @@ class TaskEngine:
         profiles = self.agents()
         prof = profiles.get(str(agent or "").lower()) or profiles.get("general") \
             or next(iter(profiles.values()))
+        collaboration = str(collaboration or "single").lower()
+        if collaboration not in ("single", "auto", "team"):
+            raise ValueError("collaboration must be single, auto, or team")
+        if parent_id and collaboration != "single":
+            raise ValueError("an agent assignment cannot create a nested team")
         now = self._clock()
         minutes = max(1, min(720, int(minutes or prof.minutes)))
         rounds = max(1, min(400, int(rounds or prof.rounds)))
-        tid = new_id()
+        tid = str(_task_id or new_id())
+        existing = self.store.get(tid)
+        if existing:
+            if (existing.get("parent_id") == parent_id
+                    and existing.get("assignment_id") == assignment_id):
+                return existing
+            raise ValueError("task id already exists")
         copied = self._copy_inputs(tid, files or [])
         not_before = float(not_before or 0)
         task_doc = {
-            "id": tid, "agent": prof.name, "title": _title(title or text), "task": text,
+            "id": tid,
+            "agent": ("coordinator" if collaboration in ("auto", "team")
+                      and "coordinator" in profiles else prof.name),
+            "preferred_agent": prof.name,
+            "title": _title(title or text), "task": text,
             "origin": origin, "deliver": deliver if deliver in ("voice", "panel", "silent") else "voice",
             "status": "scheduled" if not_before > now else "queued",
             "created": now, "started": 0.0, "finished": 0.0, "not_before": not_before,
@@ -217,12 +236,22 @@ class TaskEngine:
             "attempts": 0, "quota_until": 0.0, "wrap_up": False,
             "notes_in": [], "events": [], "files": copied,
             "result": "", "report": "", "error": "",
+            "parent_id": str(parent_id or ""),
+            "assignment_id": str(assignment_id or ""),
+            "depends_on": list(dict.fromkeys(str(x) for x in (depends_on or []))),
+            "delegation_allowed": not bool(parent_id),
         }
+        if collaboration in ("auto", "team"):
+            task_doc["collaboration"] = {
+                "requested": collaboration, "stage": "planning", "assignments": [],
+                "revision_count": 0, "coordinator_used": {"seconds": 0.0, "rounds": 0},
+            }
         for key, value in (extra or {}).items():
             task_doc.setdefault(key, value)
         self.store.create(task_doc)
         self._event(tid, "state", task_doc["status"])
-        self._wake.set()
+        if _wake:
+            self._wake.set()
         return self.store.get(tid)
 
     def get(self, tid: str) -> dict | None:
@@ -235,11 +264,36 @@ class TaskEngine:
         t = self.store.get(tid)
         if not t or t["status"] not in ACTIVE:
             return False
+        collaboration = t.get("collaboration") or {}
+        is_team_parent = (collaboration.get("requested") in ("auto", "team")
+                          and collaboration.get("stage") != "single")
         with self._lock:
             flags = self._flags.get(tid)
-            if flags is not None:                   # running now
+            if flags is not None:
                 flags["finish" if finish else "cancel"] = True
-                return True
+        if flags is not None:
+            if is_team_parent:
+                self.store.mutate(tid, lambda x: x["collaboration"].update(
+                    finish_early=bool(finish), cancel_requested=not finish,
+                    stage="waiting" if finish else x["collaboration"].get("stage")))
+                self._cancel_children(tid)
+            return True
+        if is_team_parent:
+            if finish and not collaboration.get("assignments"):
+                self.store.mutate(tid, lambda x: (
+                    x["collaboration"].update(stage="single", planning_note="Team work was stopped early."),
+                    x.update(agent=x.get("preferred_agent") or "general",
+                             wrap_up=True, status="queued", not_before=0.0, quota_until=0.0)))
+            elif finish:
+                self.store.mutate(tid, lambda x: (
+                    x["collaboration"].update(finish_early=True, stage="waiting"),
+                    x.update(status="waiting", wrap_up=True)))
+                self._cancel_children(tid)
+            else:
+                self._cancel_children(tid)
+                self._finish(tid, "cancelled")
+            self._wake.set()
+            return True
         if finish and (self.store.load_turns(tid) or (t.get("research") or {}).get("plan")):
             # It has work to write up but is not running: let it run one last,
             # tool-less round as soon as a worker and a model are free.
@@ -258,6 +312,34 @@ class TaskEngine:
         self._event(tid, "note", note)
         return True
 
+    def revise(self, tid: str, note: str) -> bool:
+        note = " ".join(str(note or "").split())
+        task = self.store.get(tid)
+        collaboration = (task or {}).get("collaboration") or {}
+        if (not note or not task or task.get("status") != "done"
+                or collaboration.get("stage") != "done"
+                or not collaboration.get("assignments")
+                or int(collaboration.get("user_revision_count") or 0) >= 1):
+            return False
+
+        def update(item):
+            state = item["collaboration"]
+            state.setdefault("previous_results", []).append({
+                "result": str(item.get("result") or "")[:40_000],
+                "report": str(item.get("report") or "")[:500],
+                "review": state.get("review") or {},
+            })
+            state["previous_results"] = state["previous_results"][-1:]
+            state.update(stage="synthesizing", review={}, revision_count=0,
+                         user_revision_count=1)
+            item.update(status="queued", finished=0.0, error="", wrap_up=False)
+            item.setdefault("notes_in", []).append(note)
+
+        self.store.mutate(tid, update)
+        self._event(tid, "state", "user requested a bounded revision")
+        self._wake.set()
+        return True
+
     # ── scheduling ───────────────────────────────────────────────────────────
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -270,6 +352,20 @@ class TaskEngine:
 
     def _dispatch(self) -> None:
         now = self._clock()
+        from core.tasks.collaboration import assignments_terminal, dependencies_state
+
+        for task in self.store.all():
+            collaboration = task.get("collaboration") or {}
+            if (task.get("status") == "waiting" and collaboration.get("stage") == "waiting"
+                    and collaboration.get("cancel_requested")):
+                self._finish(task["id"], "cancelled")
+            elif (task.get("status") == "waiting" and collaboration.get("stage") == "waiting"
+                  and assignments_terminal(self, task)):
+                self.store.mutate(task["id"], lambda x: (
+                    x["collaboration"].update(stage="synthesizing"),
+                    x.update(status="queued", not_before=0.0, quota_until=0.0)))
+                self._event(task["id"], "state", "agent assignments completed")
+
         with self._lock:
             self._workers = {k: v for k, v in self._workers.items() if v.is_alive()}
             for t in self.store.all():
@@ -279,6 +375,13 @@ class TaskEngine:
                     continue
                 if now < float(t.get("not_before") or 0) or now < float(t.get("quota_until") or 0):
                     continue
+                if t.get("parent_id"):
+                    dependency_state, reason = dependencies_state(self, t)
+                    if dependency_state == "wait":
+                        continue
+                    if dependency_state == "blocked":
+                        self._finish(t["id"], "blocked", error=reason)
+                        continue
                 self._flags[t["id"]] = {"cancel": False, "finish": bool(t.get("wrap_up")), "halt": False}
                 th = threading.Thread(target=self._work, args=(t["id"],), daemon=True,
                                       name=f"task-{t['id']}")
@@ -291,6 +394,7 @@ class TaskEngine:
             self._run(tid)
         except Exception as e:
             traceback.print_exc()
+            self._cancel_children(tid)
             self._finish(tid, "failed", error=f"{type(e).__name__}: {e}")
         finally:
             with self._lock:
@@ -321,6 +425,23 @@ class TaskEngine:
     def _run(self, tid: str) -> None:
         task = self.store.get(tid)
         flags = self._flags[tid]
+        collaboration = task.get("collaboration") or {}
+        stage = collaboration.get("stage")
+        if collaboration and stage not in ("single", "done"):
+            now = self._clock()
+            self.store.mutate(tid, lambda x: x.update(status="running", started=x.get("started") or now))
+            if not task.get("started"):
+                self._notify("started", tid, "")
+            self._event(tid, "state", "running")
+            from core.tasks.collaboration import CollaborationRunner
+            from core.tasks.brain import ask as brain_ask
+
+            runner = CollaborationRunner(self, tid, flags, self._ask or brain_ask)
+            result = runner.run()
+            if result != "single":
+                return
+            task = self.store.get(tid)
+
         profile = self.agents().get(task["agent"]) or agent_profiles.FALLBACK
         tools = self._tools_factory(task, profile)
         decls = tools.declarations()
@@ -403,6 +524,9 @@ class TaskEngine:
                 used_s += self._clock() - round_began
                 self._account(tid, used_s, rounds + (0 if final else 1))
                 result = (reply.get("text") or last_text or "").strip()
+                planning_note = (fresh.get("collaboration") or {}).get("planning_note")
+                if planning_note:
+                    result = (result + "\n\n> " + planning_note).strip()
                 self._complete(tid, result or "The task ended without a written result.")
                 return
 
@@ -410,7 +534,14 @@ class TaskEngine:
                 self._event(tid, "progress", reply["text"])
                 self._notify("progress", tid, reply["text"])
             results = []
-            for call in calls:
+            for index, call in enumerate(calls):
+                if index >= _MAX_TOOL_CALLS_PER_TURN:
+                    from core import outcome
+                    results.append({"id": call.get("id"), "name": call.get("name"),
+                                    "result": outcome.failed(
+                                        str(call.get("name") or "tool"),
+                                        "per-turn tool-call limit reached")})
+                    continue
                 if flags["cancel"] or flags["halt"]:
                     break
                 sig = call["name"] + json.dumps(call.get("args") or {}, sort_keys=True, ensure_ascii=False)
@@ -443,16 +574,87 @@ class TaskEngine:
     # ── bookkeeping ──────────────────────────────────────────────────────────
     def _account(self, tid: str, seconds: float, rounds: int) -> None:
         self.store.mutate(tid, lambda x: x.update(used={"rounds": rounds, "seconds": round(seconds, 1)}))
+        task = self.store.get(tid)
+        if task and task.get("parent_id"):
+            self._refresh_team_usage(task["parent_id"])
+
+    def _account_coordinator(self, tid: str, seconds: float, rounds: int) -> None:
+        def update(task):
+            usage = task["collaboration"].setdefault(
+                "coordinator_used", {"seconds": 0.0, "rounds": 0})
+            usage["seconds"] = round(float(usage.get("seconds") or 0) + seconds, 1)
+            usage["rounds"] = int(usage.get("rounds") or 0) + rounds
+
+        self.store.mutate(tid, lambda task: task.get("collaboration") and update(task))
+        self._refresh_team_usage(tid)
+
+    def _refresh_team_usage(self, parent_id: str) -> None:
+        parent = self.store.get(parent_id)
+        if not parent or not parent.get("collaboration"):
+            return
+        own = parent["collaboration"].get("coordinator_used") or {}
+        seconds = float(own.get("seconds") or 0)
+        rounds = int(own.get("rounds") or 0)
+        for assignment in parent["collaboration"].get("assignments") or []:
+            child = self.store.get(assignment.get("task_id") or "")
+            if child:
+                seconds += float((child.get("used") or {}).get("seconds") or 0)
+                rounds += int((child.get("used") or {}).get("rounds") or 0)
+        self.store.update(parent_id, used={"seconds": round(seconds, 1), "rounds": rounds})
 
     def _event(self, tid: str, kind: str, text: str) -> None:
         entry = {"t": self._clock(), "kind": kind, "text": " ".join(str(text or "").split())[:300]}
         self.store.mutate(tid, lambda x: x.setdefault("events", []).append(entry))
+        task = self.store.get(tid)
+        if task and task.get("parent_id"):
+            self._sync_parent_assignment(task, kind, entry["text"])
 
     def _notify(self, event: str, tid: str, text: str) -> None:
+        task = self.store.get(tid)
+        if task and task.get("parent_id"):
+            parent_id = task["parent_id"]
+            detail = f"{task.get('agent') or 'Agent'}: {str(text or event)[:220]}"
+            self._event(parent_id, "progress", detail)
+            try:
+                self.notify("progress", self.store.get(parent_id), detail)
+            except Exception:
+                traceback.print_exc()
+            return
         try:
             self.notify(event, self.store.get(tid), text)
         except Exception:
             traceback.print_exc()
+
+    def _sync_parent_assignment(self, child: dict, kind: str, text: str) -> None:
+        parent_id, assignment_id = child.get("parent_id"), child.get("assignment_id")
+        if not parent_id or not assignment_id:
+            return
+        from core.tasks.collaboration import _assignment_status
+
+        def update(parent):
+            collab = parent.get("collaboration") or {}
+            for assignment in collab.get("assignments") or []:
+                if assignment.get("id") != assignment_id:
+                    continue
+                assignment["task_id"] = child["id"]
+                assignment["status"] = _assignment_status(child.get("status"))
+                assignment["attempts"] = int(child.get("attempts") or 0)
+                if kind == "progress":
+                    assignment["progress"] = text[:300]
+                if child.get("status") in ("done", "failed", "cancelled", "blocked"):
+                    assignment["result"] = str(child.get("result") or "")[:8_000]
+                    assignment["report"] = str(child.get("report") or "")[:500]
+                    assignment["error"] = str(child.get("error") or "")[:500]
+                break
+
+        self.store.mutate(parent_id, update)
+
+    def _cancel_children(self, parent_id: str) -> None:
+        parent = self.store.get(parent_id) or {}
+        for assignment in (parent.get("collaboration") or {}).get("assignments") or []:
+            child_id = assignment.get("task_id")
+            if child_id:
+                self.cancel(child_id)
 
     def _complete(self, tid: str, result: str) -> None:
         task = self.store.get(tid)
@@ -468,6 +670,9 @@ class TaskEngine:
         now = self._clock()
         stamp = time.strftime("%Y-%m-%d", time.localtime(now))
         path = self.reports_dir / f"{stamp}-{_slug(task['title'])}-{task['id']}.md"
+        revision = int((task.get("collaboration") or {}).get("user_revision_count") or 0)
+        if revision:
+            path = self.reports_dir / f"{stamp}-{_slug(task['title'])}-{task['id']}-revision-{revision}.md"
         minutes = task["used"]["seconds"] / 60
         started = time.strftime("%Y-%m-%d %H:%M", time.localtime(task.get("started") or task["created"]))
         finished = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))

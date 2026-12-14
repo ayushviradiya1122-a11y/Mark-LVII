@@ -108,6 +108,8 @@ def _notify(event: str, task: dict | None, text: str) -> None:
     deliver = task.get("deliver") or "voice"
     if event == "started":
         _call("write_log", f"SYS: Background task started — {title}")
+    elif event == "progress" and (task.get("collaboration") or {}).get("assignments"):
+        _call("write_log", f"SYS: {title} — {str(text or '')[:240]}")
     elif event == "done":
         _call("write_log", f"SYS: Background task finished — {title}")
         if deliver == "silent":
@@ -131,9 +133,18 @@ def _notify(event: str, task: dict | None, text: str) -> None:
     elif event == "failed":
         _call("write_log", f"ERR: Background task failed — {title}: {(task.get('error') or '')[:160]}")
         if deliver != "silent":
+            partial = str(task.get("result") or "").strip()
+            if partial:
+                body = f"{title}\n\nPartial result — this task did not fully complete:\n\n{partial}"
+                report = task.get("report") or ""
+                if report:
+                    body += f"\n\n— Partial report: {report}"
+                _call("show_content", "BACKGROUND TASK INCOMPLETE", body[:4000])
             _call("request_say",
                   f"[BACKGROUND TASK FAILED] The background task '{title[:120]}' could not finish: "
-                  f"{(task.get('error') or 'unknown reason')[:200]}. Tell the user in one short "
+                  f"{(task.get('error') or 'unknown reason')[:200]}."
+                  + (" A partial result is on screen." if partial else "")
+                  + " Tell the user in one short "
                   f"sentence, in their language. Do not call any tool for this.")
     elif event == "waiting":
         _call("write_log", f"SYS: Background task waiting for a model (quota) — {title}")
